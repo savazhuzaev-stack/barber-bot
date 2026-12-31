@@ -5,7 +5,7 @@ import threading
 import time as pytime
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 DB_PATH = "booking.db"
 
@@ -30,6 +30,11 @@ def is_admin_chat(chat_id: str | int) -> bool:
 @app.get("/")
 def root():
     return {"status": "ok", "bot": "Barberbek007_bot"}
+
+
+@app.head("/")
+def root_head():
+    return Response(status_code=200)
 
 
 @app.get("/health")
@@ -71,6 +76,14 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'pending',
                 reminded INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blocked_slots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                block_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                UNIQUE(provider_id, block_date, start_time)
             );
             """
         )
@@ -119,50 +132,73 @@ def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) ->
 
 
 def main_menu_keyboard(is_admin: bool = False) -> dict:
-    rows = [[{"text": "✂️ Navbatga yozilish"}, {"text": "📋 Navbatlarim"}]]
+    rows = [
+        [{"text": "✂️ Navbatga yozilish"}, {"text": "🕒 Bo‘sh vaqtlar"}],
+        [{"text": "📋 Navbatlarim"}],
+    ]
     if is_admin:
-        rows.append([{"text": "📊 Bugungi navbatlar (Usta)"}])
+        rows.append([{"text": "📊 Bugungi navbatlar (Usta)"}, {"text": "🚫 Vaqtni yopish / ochish"}])
     return {"keyboard": rows, "resize_keyboard": True}
 
 
-def get_free_slots(provider: sqlite3.Row, target_date: date) -> list[str]:
-    with get_conn() as conn:
-        booked = {
-            r["start_time"]
-            for r in conn.execute(
-                """
-                SELECT start_time FROM bookings
-                WHERE provider_id = ? AND booking_date = ? AND status != 'cancelled'
-                """,
-                (provider["id"], target_date.isoformat()),
-            ).fetchall()
-        }
-
+def get_all_day_slots(provider: sqlite3.Row, target_date: date) -> list[str]:
     start_dt = datetime.strptime(f"{target_date.isoformat()} {provider['work_start']}", "%Y-%m-%d %H:%M")
     end_dt = datetime.strptime(f"{target_date.isoformat()} {provider['work_end']}", "%Y-%m-%d %H:%M")
     step = timedelta(minutes=provider["duration_min"])
-    now = datetime.now()
-
     slots: list[str] = []
     cur = start_dt
     while cur + step <= end_dt:
-        if target_date == date.today() and cur <= now:
-            cur += step
-            continue
-        hm = cur.strftime("%H:%M")
-        if hm not in booked:
-            slots.append(hm)
+        slots.append(cur.strftime("%H:%M"))
         cur += step
     return slots
 
 
-def date_buttons() -> dict:
+def get_booked_slots(provider_id: int, target_date: date) -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT start_time FROM bookings
+            WHERE provider_id = ? AND booking_date = ? AND status != 'cancelled'
+            """,
+            (provider_id, target_date.isoformat()),
+        ).fetchall()
+    return {r["start_time"] for r in rows}
+
+
+def get_blocked_slots(provider_id: int, target_date: date) -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT start_time FROM blocked_slots
+            WHERE provider_id = ? AND block_date = ?
+            """,
+            (provider_id, target_date.isoformat()),
+        ).fetchall()
+    return {r["start_time"] for r in rows}
+
+
+def get_free_slots(provider: sqlite3.Row, target_date: date) -> list[str]:
+    booked = get_booked_slots(provider["id"], target_date)
+    blocked = get_blocked_slots(provider["id"], target_date)
+    now = datetime.now()
+
+    slots: list[str] = []
+    for hm in get_all_day_slots(provider, target_date):
+        slot_dt = datetime.strptime(f"{target_date.isoformat()} {hm}", "%Y-%m-%d %H:%M")
+        if target_date == date.today() and slot_dt <= now:
+            continue
+        if hm not in booked and hm not in blocked:
+            slots.append(hm)
+    return slots
+
+
+def date_buttons(prefix: str = "date") -> dict:
     today = date.today()
     buttons, row = [], []
     for i in range(7):
         d = today + timedelta(days=i)
         label = "Bugun" if i == 0 else ("Ertaga" if i == 1 else d.strftime("%d.%m"))
-        row.append({"text": f"{label} ({d.strftime('%d.%m')})", "callback_data": f"date:{d.isoformat()}"})
+        row.append({"text": f"{label} ({d.strftime('%d.%m')})", "callback_data": f"{prefix}:{d.isoformat()}"})
         if len(row) == 2:
             buttons.append(row)
             row = []
@@ -181,6 +217,32 @@ def slot_buttons(slots: list[str]) -> dict:
     if row:
         buttons.append(row)
     buttons.append([{"text": "⬅️ Sanani o‘zgartirish", "callback_data": "back_date"}])
+    return {"inline_keyboard": buttons}
+
+
+def admin_slot_manage_keyboard(provider: sqlite3.Row, target_date: date) -> dict:
+    booked = get_booked_slots(provider["id"], target_date)
+    blocked = get_blocked_slots(provider["id"], target_date)
+    d_str = target_date.isoformat()
+
+    buttons, row = [], []
+    for hm in get_all_day_slots(provider, target_date):
+        if hm in booked:
+            label = f"👤 {hm}"
+            cb = f"noop_booked:{hm}"
+        elif hm in blocked:
+            label = f"🚫 {hm}"
+            cb = f"unblock:{d_str}:{hm}"
+        else:
+            label = f"✅ {hm}"
+            cb = f"block:{d_str}:{hm}"
+        row.append({"text": label, "callback_data": cb})
+        if len(row) == 4:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    buttons.append([{"text": "⬅️ Boshqa sana", "callback_data": "blk_dates"}])
     return {"inline_keyboard": buttons}
 
 
@@ -311,7 +373,15 @@ def handle_message(msg: dict) -> None:
 
     if text == "✂️ Navbatga yozilish":
         USER_STATE[chat_id] = {"step": "choosing_date"}
-        send_msg(chat_id, "📅 <b>Sanani tanlang:</b>", date_buttons())
+        send_msg(chat_id, "📅 <b>Sanani tanlang:</b>", date_buttons("date"))
+        return
+
+    if text == "🕒 Bo‘sh vaqtlar":
+        send_msg(
+            chat_id,
+            "🕒 <b>Bo‘sh vaqtlarni ko‘rish uchun sanani tanlang:</b>",
+            date_buttons("view_date"),
+        )
         return
 
     if text == "📋 Navbatlarim":
@@ -320,6 +390,15 @@ def handle_message(msg: dict) -> None:
 
     if text in ("📊 Bugungi navbatlar (Usta)", "/bookings") and is_admin:
         send_admin_today_bookings(chat_id)
+        return
+
+    if text == "🚫 Vaqtni yopish / ochish" and is_admin:
+        send_msg(
+            chat_id,
+            "🚫 <b>Soatlarni boshqarish uchun sanani tanlang:</b>\n"
+            "<code>✅</code> — ochiq | <code>🚫</code> — yopiq | <code>👤</code> — navbat bor",
+            date_buttons("blk_date"),
+        )
         return
 
     state = USER_STATE.get(chat_id)
@@ -349,7 +428,7 @@ def handle_message(msg: dict) -> None:
         free_slots = get_free_slots(provider, date.fromisoformat(b_date_str))
         if start_hm not in free_slots:
             USER_STATE.pop(chat_id, None)
-            send_msg(chat_id, "😔 Afsuski, bu vaqt band bo‘lib qoldi. Qaytadan tanlang.", main_menu_keyboard(is_admin))
+            send_msg(chat_id, "😔 Afsuski, bu vaqt band bo‘lib qoldi yoki yopilgan. Qaytadan tanlang.", main_menu_keyboard(is_admin))
             return
 
         end_hm = (
@@ -410,7 +489,56 @@ def handle_callback(cb: dict) -> None:
                 "message_id": cb["message"]["message_id"],
                 "text": "📅 <b>Sanani tanlang:</b>",
                 "parse_mode": "HTML",
-                "reply_markup": date_buttons(),
+                "reply_markup": date_buttons("date"),
+            },
+        )
+        return
+
+    if data.startswith("view_date:"):
+        chosen_date = data.split(":", 1)[1]
+        d_obj = date.fromisoformat(chosen_date)
+        free = get_free_slots(provider, d_obj)
+        booked = sorted(get_booked_slots(provider["id"], d_obj))
+        blocked = sorted(get_blocked_slots(provider["id"], d_obj))
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+
+        free_txt = ", ".join(free) if free else "Bo‘sh vaqt yo‘q"
+        booked_txt = ", ".join(booked) if booked else "Yo‘q"
+        blocked_txt = ", ".join(blocked) if blocked else "Yo‘q"
+
+        markup = {
+            "inline_keyboard": [
+                [{"text": "✂️ Shu kunga yozilish", "callback_data": f"date:{chosen_date}"}],
+                [{"text": "⬅️ Boshqa sana", "callback_data": "view_dates"}],
+            ]
+        }
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": (
+                    f"🕒 <b>{chosen_date} holati:</b>\n\n"
+                    f"✅ <b>Bo‘sh:</b> {free_txt}\n"
+                    f"👤 <b>Band:</b> {booked_txt}\n"
+                    f"🚫 <b>Yopiq:</b> {blocked_txt}"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": markup,
+            },
+        )
+        return
+
+    if data == "view_dates":
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": "🕒 <b>Bo‘sh vaqtlarni ko‘rish uchun sanani tanlang:</b>",
+                "parse_mode": "HTML",
+                "reply_markup": date_buttons("view_date"),
             },
         )
         return
@@ -428,7 +556,7 @@ def handle_callback(cb: dict) -> None:
                     "message_id": cb["message"]["message_id"],
                     "text": f"😔 <b>{chosen_date}</b> sanasida bo‘sh vaqt qolmagan. Boshqa sana tanlang:",
                     "parse_mode": "HTML",
-                    "reply_markup": date_buttons(),
+                    "reply_markup": date_buttons("date"),
                 },
             )
             return
@@ -449,12 +577,79 @@ def handle_callback(cb: dict) -> None:
         chosen_slot = data.split(":", 1)[1]
         state = USER_STATE.get(chat_id)
         if not state or "date" not in state:
-            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Qaytadan boshlang"})
-            return
+            state = {"date": date.today().isoformat()}
+            USER_STATE[chat_id] = state
         state["slot"] = chosen_slot
         state["step"] = "waiting_name"
         tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Vaqt: {chosen_slot}"})
         send_msg(chat_id, f"Tanlandi: <b>{state['date']}</b> soat <b>{chosen_slot}</b>.\n\n👤 Ismingizni kiriting:")
+        return
+
+    if is_admin_chat(chat_id) and data == "blk_dates":
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": "🚫 <b>Soatlarni boshqarish uchun sanani tanlang:</b>",
+                "parse_mode": "HTML",
+                "reply_markup": date_buttons("blk_date"),
+            },
+        )
+        return
+
+    if is_admin_chat(chat_id) and data.startswith("blk_date:"):
+        d_str = data.split(":", 1)[1]
+        d_obj = date.fromisoformat(d_str)
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        tg_api(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "text": (
+                    f"🚫 <b>{d_str}</b> soatlarini boshqarish:\n"
+                    "<code>✅</code> — ochiq (bosilsa yopiladi)\n"
+                    "<code>🚫</code> — yopiq (bosilsa ochiladi)\n"
+                    "<code>👤</code> — navbat bor"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": admin_slot_manage_keyboard(provider, d_obj),
+            },
+        )
+        return
+
+    if is_admin_chat(chat_id) and data.startswith(("block:", "unblock:")):
+        action, d_str, hm = data.split(":", 2)
+        d_obj = date.fromisoformat(d_str)
+        with get_conn() as conn:
+            if action == "block":
+                conn.execute(
+                    "INSERT OR IGNORE INTO blocked_slots (provider_id, block_date, start_time) VALUES (?, ?, ?)",
+                    (provider["id"], d_str, hm),
+                )
+                ans = f"🚫 {hm} yopildi"
+            else:
+                conn.execute(
+                    "DELETE FROM blocked_slots WHERE provider_id = ? AND block_date = ? AND start_time = ?",
+                    (provider["id"], d_str, hm),
+                )
+                ans = f"✅ {hm} ochildi"
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": ans})
+        tg_api(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat_id,
+                "message_id": cb["message"]["message_id"],
+                "reply_markup": admin_slot_manage_keyboard(provider, d_obj),
+            },
+        )
+        return
+
+    if data.startswith("noop_booked:"):
+        hm = data.split(":", 1)[1]
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"{hm} da navbat bor"})
         return
 
     if data.startswith(("confirm:", "cancel:")) and is_admin_chat(chat_id):
